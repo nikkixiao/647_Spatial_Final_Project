@@ -1,0 +1,233 @@
+---
+title: "647 Clustering code"
+author: "Daniel Hu"
+date: "2026-11-25"
+output: pdf_document
+---
+
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(sf)
+library(tigris)
+library(spdep)    
+library(RANN)     
+library(mclust)   
+# igraph used via igraph::
+
+options(tigris_use_cache = TRUE)
+set.seed(1)
+```
+
+### Data adjustments
+
+```{r}
+raw <- readRDS('PLACES_FILTERED')
+meas_cols <- names(raw)[7:ncol(raw)]
+
+dat <- raw %>%
+  group_by(loc_id) %>%
+  summarise(across(c(TotalPopulation, TotalPop18plus), first),
+            across(all_of(meas_cols), ~ first(.x[!is.na(.x)])), .groups = "drop") %>%
+  mutate(across(c(TotalPopulation, TotalPop18plus), readr::parse_number)) %>%   
+  filter(loc_id != "US--59") %>%                       
+  mutate(GEOID = sprintf("%05d", as.integer(sub(".*-", "", loc_id))))
+
+counties <- tigris::counties(cb = TRUE, year = 2025) %>%
+  filter(!STATEFP %in% c("02", "15", "60", "66", "69", "72", "78")) %>%   # CONUS only
+  st_transform(5070) %>% select(GEOID)
+
+polys <- inner_join(counties, dat, by = "GEOID")
+
+nrow(polys)
+```
+
+### Functions
+
+```{r}
+build_graph <- function(polys) {
+  n  <- nrow(polys)
+  nb <- spdep::poly2nb(polys, queen = TRUE)
+  e  <- do.call(rbind, lapply(seq_len(n), function(i) if (nb[[i]][1] == 0) NULL else cbind(i, nb[[i]])))
+  e  <- e[e[, 1] < e[, 2], , drop = FALSE]
+  xy <- st_coordinates(st_centroid(st_geometry(polys)))
+  mk <- function(e) igraph::add_edges(igraph::make_empty_graph(n, directed = FALSE), as.vector(t(e)))
+  n_bridges <- 0
+  repeat {
+    memb <- igraph::components(mk(e))$membership
+    if (max(memb) == 1) break
+    i <- which(memb == which.min(tabulate(memb)))
+    o <- setdiff(seq_len(n), i)
+    nn <- RANN::nn2(xy[o, , drop = FALSE], xy[i, , drop = FALSE], k = 1)
+    j  <- which.min(nn$nn.dists)
+    e  <- rbind(e, c(i[j], o[nn$nn.idx[j]]))
+    n_bridges <- n_bridges + 1
+  }
+  e <- cbind(pmin(e[, 1], e[, 2]), pmax(e[, 1], e[, 2]))
+  list(edges = e, g = mk(e), n_bridges = n_bridges)
+}
+
+data_mst <- function(X, gr) {
+  w <- sqrt(rowSums((X[gr$edges[, 1], , drop = FALSE] - X[gr$edges[, 2], , drop = FALSE])^2))
+  igraph::as_edgelist(igraph::mst(gr$g, weights = w), names = FALSE)
+}
+
+rand_tree <- function(gr)
+  igraph::as_edgelist(igraph::mst(gr$g, weights = runif(igraph::ecount(gr$g))), names = FALSE)
+
+
+tree_cuts <- function(X, tree, kmax = 60, min_size = 10) {
+  X <- as.matrix(X); n <- nrow(X); p <- ncol(X); ne <- nrow(tree)
+  adj_nb <- split(c(tree[, 2], tree[, 1]), factor(c(tree[, 1], tree[, 2]), levels = 1:n))
+  adj_e  <- split(rep(seq_len(ne), 2),     factor(c(tree[, 1], tree[, 2]), levels = 1:n))
+
+  best_split <- function(root, cut) {        
+    parent <- integer(n); pedge <- integer(n); ord <- integer(n); m <- 0L; stack <- root
+    while (length(stack)) {
+      v <- stack[length(stack)]; stack <- stack[-length(stack)]
+      m <- m + 1L; ord[m] <- v
+      keep <- !cut[adj_e[[v]]] & adj_nb[[v]] != parent[v]
+      kids <- adj_nb[[v]][keep]
+      parent[kids] <- v; pedge[kids] <- adj_e[[v]][keep]
+      stack <- c(stack, kids)
+    }
+    if (m < 2 * min_size) return(list(gain = -Inf, edge = NA_integer_))
+    ord <- ord[seq_len(m)]
+    sn <- numeric(n); S <- matrix(0, n, p)
+    sn[ord] <- 1; S[ord, ] <- X[ord, , drop = FALSE]
+    for (v in rev(ord[-1])) { pv <- parent[v]; sn[pv] <- sn[pv] + sn[v]; S[pv, ] <- S[pv, ] + S[v, ] }
+    v <- ord[-1]; nA <- sn[v]; nB <- m - nA; SA <- S[v, , drop = FALSE]
+    St <- matrix(S[root, ], length(v), p, byrow = TRUE)
+    gain <- nA * nB / m * rowSums((SA / nA - (St - SA) / nB)^2)     # SS removed by each cut
+    gain[nA < min_size | nB < min_size] <- -Inf
+    j <- which.max(gain); list(gain = gain[j], edge = pedge[v[j]])
+  }
+
+  cut <- logical(ne); rec <- list(best_split(1L, cut))
+  cut_order <- integer(0); gains <- numeric(0)
+  for (s in seq_len(kmax - 1)) {
+    g <- vapply(rec, function(r) r$gain, numeric(1)); j <- which.max(g)
+    if (!is.finite(g[j])) break
+    e <- rec[[j]]$edge; cut[e] <- TRUE
+    cut_order <- c(cut_order, e); gains <- c(gains, g[j])
+    rec[[j]] <- best_split(tree[e, 1], cut); rec[[length(rec) + 1]] <- best_split(tree[e, 2], cut)
+  }
+  list(tree = tree, n = n, cut_order = cut_order, gains = gains,
+       tss = sum(scale(X, scale = FALSE)^2))
+}
+
+tree_r2 <- function(tc) cumsum(tc$gains) / tc$tss        
+
+comps <- function(tree, n) igraph::components(
+  igraph::add_edges(igraph::make_empty_graph(n, directed = FALSE), as.vector(t(tree))))$membership
+
+tree_labels <- function(tc, k) {                        
+  drop <- tc$cut_order[seq_len(k - 1)]
+  comps(if (length(drop)) tc$tree[-drop, , drop = FALSE] else tc$tree, tc$n)
+}
+
+ss_r2 <- function(X, g) {                                 
+  X <- as.matrix(X); n <- nrow(X); mu <- colMeans(X)
+  (sum(rowSums(rowsum(X, g)^2) / as.vector(table(g))) - n * sum(mu^2)) / (sum(X^2) - n * sum(mu^2))
+}
+
+elbow_k <- function(k, y) {                             
+  xs <- (k - min(k)) / diff(range(k)); ys <- (y - min(y)) / diff(range(y)); k[which.max(ys - xs)]
+}
+
+map_partition <- function(sf_polys, g, title) {
+  d   <- sf_polys %>% transmute(cluster = factor(g))
+  lab <- d %>% group_by(cluster) %>% summarise(.groups = "drop") %>%   
+    st_point_on_surface()                                              
+  ggplot() +
+    geom_sf(data = d, aes(fill = cluster), color = "white", linewidth = 0.03) +
+    geom_sf_label(data = lab, aes(label = cluster), size = 3,
+                  fill = alpha("green", 0.75), label.size = 0, label.padding = unit(0.15, "lines")) +
+    scale_fill_viridis_d(option = "magma", direction = -1) +
+    labs(title = title) + theme_void()
+}
+```
+
+### Variable selection
+
+Counties missing this measure are dropped, and the graph is rebuilt on the rest.
+
+```{r}
+var <- meas_cols[1]
+sub <- filter(polys, !is.na(.data[[var]]))
+x   <- scale(st_drop_geometry(sub)[, var, drop = FALSE])
+gr  <- build_graph(sub)
+cat("counties:", nrow(sub), "| bridging edges added:", gr$n_bridges, "\n")
+```
+
+### K selection
+
+The method needs one pass of tree cutting, which gives the partition and R² for every k at once. Three diagnostics are read together:
+
+
+```{r}
+min_size <- 10
+k_states <- n_distinct(substr(sub$GEOID, 1, 2))          # matched-k reference value
+kmax <- max(60, k_states + 10); ks <- 2:kmax; n <- nrow(x)
+
+tc <- tree_cuts(x, data_mst(x, gr), kmax, min_size)      # the single SKATER pass
+R2 <- tree_r2(tc)[seq_along(ks)]
+
+B_null <- 10; B_stab <- 6
+R2_null <- rowMeans(sapply(seq_len(B_null), function(b) {
+  tr <- rand_tree(gr); o <- sample(nrow(tr))
+  sapply(ks, function(k) ss_r2(x, comps(tr[-o[seq_len(k - 1)], , drop = FALSE], n)))
+}))
+
+tcs  <- lapply(seq_len(B_stab), function(b) tree_cuts(x, rand_tree(gr), kmax, min_size))
+stab <- sapply(ks, function(k) {
+  l <- lapply(tcs, tree_labels, k = k)
+  mean(combn(B_stab, 2, function(ij) mclust::adjustedRandIndex(l[[ij[1]]], l[[ij[2]]])))
+})
+
+k_tab <- tibble(k = ks, R2 = R2, R2_null = R2_null, gap = R2 - R2_null,
+                marginal = c(R2[1], diff(R2)), stability = stab)
+k_tab
+cat("elbow of the R2 curve at k =", elbow_k(k_tab$k, k_tab$R2), "\n")
+```
+
+```{r}
+k_tab %>% select(k, SKATER = R2, `Geography-only null` = R2_null) %>%
+  pivot_longer(-k, names_to = "method", values_to = "R2") %>%
+  ggplot(aes(k, R2, color = method)) + geom_line() +
+  geom_vline(xintercept = k_states, linetype = "dotted") +
+  labs(title = paste0(var, ": variance explained vs k"),
+       subtitle = "dotted line = number of states", y = "R²")
+
+k_tab %>% select(k, `Gap over null` = gap, `Marginal R² gain` = marginal, `Stability (ARI)` = stability) %>%
+  pivot_longer(-k, names_to = "metric", values_to = "value") %>%
+  ggplot(aes(k, value)) + geom_line() + facet_wrap(~ metric, scales = "free_y") +
+  labs(title = paste0(var, ": k-selection diagnostics"))
+
+
+```
+
+
+
+```{r}
+# use either k_states to choose the amount of states (47), or the results from the diagnostic plots, in this case 10
+
+#k_use <- k_states     
+k_use = 10
+```
+
+### Final partition
+
+```{r final}
+g_sk <- tree_labels(tc, k_use)
+g_sk <- match(g_sk, order(tapply(sub[[var]], g_sk, mean)))
+cat("R2 at k =", k_use, ":", round(ss_r2(x, g_sk), 3), "\n")
+
+sub %>% st_drop_geometry() %>% mutate(cluster = g_sk) %>%
+  group_by(cluster) %>%
+  summarise(counties = n(), mean = mean(.data[[var]]), sd = sd(.data[[var]]),
+            population = sum(TotalPopulation, na.rm = TRUE))
+
+map_partition(sub, g_sk, paste0(var, ": SKATER spanning-tree partition, k = ", k_use))
+```
+

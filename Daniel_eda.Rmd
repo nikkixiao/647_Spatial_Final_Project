@@ -80,11 +80,15 @@ as.data.frame(as.table(cors)) %>%
 ```
 
 ```{r}
-as.data.frame(as.table(cors)) %>%
+cor_data_abs <- as.data.frame(as.table(cors)) %>%
   rename(m1 = Var1, m2 = Var2, r = Freq) %>%
   filter(as.character(m1) < as.character(m2)) %>%
-  arrange(desc(abs(r))) %>%
-  head(15)
+  arrange(desc(abs(r))) 
+
+plot(cor_data_abs$r)
 ```
 
-- top correlations ranked
+```{r}
+
+```
+
