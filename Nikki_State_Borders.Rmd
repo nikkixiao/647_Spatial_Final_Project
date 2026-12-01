@@ -18,17 +18,17 @@ options(tigris_use_cache = TRUE)
 
 ## Research question
 
-1.  Which measure has the greatest agreement with state borders when the same `k = 10` clustering procedure is used for every measure?
+1.  Which measure has the greatest agreement with state borders when the same `k = 47` clustering procedure is used for every measure?
 2.  After selecting that measure, how does its agreement with state borders change for different values of `k`?
 
 Agreement with state borders is descriptive. It does not show that state legislation caused the observed health pattern.
 
-## Step 1: Choose a measure using k = 10
+## Step 1: Choose a measure using k = 47
 
-The same clustering method, seed, minimum cluster size, and `k = 10` were used for every available measure. The state for each county is identified using the first two digits of its county FIPS code.
+The same clustering method, seed, minimum cluster size, and `k = 47` were used for every available measure. This matches the number of state/DC partitions in the study area. The state for each county is identified using the first two digits of its county FIPS code.
 
 ```{r read-all-measures}
-all_measures <- readRDS("all_cluster_results.rds") %>%
+all_measures <- readRDS("all_cluster_results_k47.rds") %>%
   dplyr::mutate(state_fips = substr(GEOID, 1, 2))
 
 dim(all_measures)
@@ -36,9 +36,9 @@ length(unique(all_measures$measure))
 length(unique(all_measures$GEOID))
 ```
 
-The Adjusted Rand Index (ARI) compares the 10-cluster partition with the state partition. A larger ARI means greater agreement. An ARI near zero means little agreement beyond chance, while an ARI of one means identical partitions.
+The Adjusted Rand Index (ARI) compares the 47-cluster partition with the state partition. A larger ARI means greater agreement. An ARI near zero means little agreement beyond chance, while an ARI of one means identical partitions.
 
-```{r rank-measures-k10}
+```{r rank-measures-k47}
 measure_ranking <- all_measures %>%
   dplyr::group_by(measure) %>%
   dplyr::summarise(
@@ -53,14 +53,32 @@ measure_ranking <- all_measures %>%
 measure_ranking
 ```
 
+Several social-needs measures cover only 2,264 counties, while the main PLACES
+measures cover 2,921 counties. To avoid choosing a measure because it was
+evaluated on a smaller and different geographic sample, the final selection is
+made among measures with complete 2,921-county coverage.
+
+```{r complete-coverage-ranking}
+maximum_coverage <- max(measure_ranking$counties)
+
+complete_coverage_ranking <- measure_ranking %>%
+  dplyr::filter(counties == maximum_coverage) %>%
+  dplyr::arrange(dplyr::desc(ARI)) %>%
+  dplyr::mutate(complete_coverage_rank = dplyr::row_number()) %>%
+  dplyr::select(complete_coverage_rank, measure, counties, ARI)
+
+complete_coverage_ranking
+```
+
 ```{r top-measures-plot, fig.width=8, fig.height=6}
-measure_ranking %>%
+complete_coverage_ranking %>%
   dplyr::slice_head(n = 10) %>%
   dplyr::mutate(measure = reorder(measure, ARI)) %>%
   ggplot(aes(x = ARI, y = measure)) +
   geom_col(fill = "steelblue") +
   labs(
-    title = "Greatest State-Border Agreement with k = 10",
+    title = "Greatest State-Border Agreement with k = 47",
+    subtitle = "Measures with complete 2,921-county coverage",
     x = "Adjusted Rand Index",
     y = NULL
   ) +
@@ -68,14 +86,22 @@ measure_ranking %>%
 ```
 
 ```{r select-depression}
-selected_measure <- measure_ranking$measure[1]
-selected_ARI <- measure_ranking$ARI[1]
+raw_best_measure <- measure_ranking$measure[1]
+raw_best_ARI <- measure_ranking$ARI[1]
+selected_measure <- complete_coverage_ranking$measure[1]
+selected_ARI <- complete_coverage_ranking$ARI[1]
 
+raw_best_measure
+raw_best_ARI
 selected_measure
 selected_ARI
 ```
 
-**`r selected_measure`** ranks first when `k = 10`, with an ARI of `r round(selected_ARI, 3)`. It also has observations for `r measure_ranking$counties[1]` counties. Depression is therefore used for the remaining sensitivity analysis.
+Across every measure, **`r raw_best_measure`** has the largest ARI
+(`r round(raw_best_ARI, 3)`), but it covers only 2,264 counties. Among measures
+with complete 2,921-county coverage, **`r selected_measure`** ranks first with
+an ARI of `r round(selected_ARI, 3)`. Depression is therefore used for the
+remaining sensitivity analysis.
 
 ## Step 2: Compare different k values for depression
 
@@ -182,7 +208,12 @@ The 10-cluster map displays broad depression regions that cross multiple state l
 
 ## Conclusion
 
-At `k = 10`, depression has the greatest state-border agreement among the 35 available measures, with an ARI of `r round(selected_ARI, 3)`. This provides a consistent, numerical reason for selecting depression rather than choosing a map only because it looks interesting.
+At `k = 47`, loneliness has the greatest raw state-border agreement, but it is
+available for substantially fewer counties. Among measures with complete
+2,921-county coverage, depression has the greatest agreement, with an ARI of
+`r round(selected_ARI, 3)`. The measure was therefore selected using both a
+prespecified agreement statistic and a consistent geographic-coverage rule,
+rather than choosing a map only because it looks interesting.
 
 When depression is held fixed and `k` is varied, agreement generally increases as the number of clusters approaches the number of state/DC partitions. At `k = 47`, the ARI is `r round(depression_ARI$ARI[depression_ARI$k == 47], 3)`, indicating moderate agreement. The partitions are not identical, so depression displays both state-level alignment and broader regional structure that crosses state lines.
 
