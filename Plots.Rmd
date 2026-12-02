@@ -1,0 +1,81 @@
+---
+title: "STAT 647 Project Plots"
+author: "Emilie Bui"
+date: "2026-12-01"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_knit$set(
+  root.dir = "C:/Users/18328/Downloads" # Change root directory if you run this yourself
+)
+library(tidyverse)
+library(sf)
+library(tigris)
+library(purrr)
+library(cluster)
+library(lwgeom)
+```
+
+```{r}
+raw <- readRDS('PLACES_FILTERED')
+```
+
+```{r}
+meas_cols <- names(raw)[7:ncol(raw)]
+data <- raw %>%
+  group_by(loc_id) %>%
+  summarise(
+    across(c(TotalPopulation, TotalPop18plus, Geolocation), first),
+    across(all_of(meas_cols), function(x) first(x[!is.na(x)])),
+    .groups = "drop"
+  ) # this just groups all the loc_ids and combines rows
+
+us <- filter(data, loc_id == "US--59") 
+
+data <- data %>% filter(loc_id != "US--59")
+table(rowSums(!is.na(data[meas_cols])))
+```
+
+```{r}
+# Convert geolocation to spatial coordinates
+data_sf <- data %>%
+  filter(!is.na(Geolocation)) %>%
+  mutate(geometry = st_as_sfc(Geolocation, crs = 4326)) %>%
+  select(-Geolocation) %>%
+  st_as_sf(sf_column_name = "geometry")
+```
+
+```{r}
+options(tigris_use_cache = TRUE)
+
+map_meas <- function(var){
+  counties <- tigris::counties(cb = TRUE, resolution = "20m", year = 2022) %>%
+    filter(!STATEFP %in% c("02", "15", "60", "66", "69", "72", "78")) %>%
+    st_transform(4326)
+
+  county_vals <- data_sf %>%
+    filter(!is.na(.data[[var]])) %>%
+    st_transform(4326) %>%
+    st_join(counties["GEOID"], join = st_within) %>%
+    st_drop_geometry() %>%
+    filter(!is.na(GEOID)) %>%
+    group_by(GEOID) %>%
+    summarise(value = mean(.data[[var]], na.rm = TRUE), .groups = "drop")
+
+  map_df <- counties %>%
+    left_join(county_vals, by = "GEOID")
+
+  ggplot(map_df) +
+    geom_sf(aes(fill = value), color = "white", linewidth = 0.05) +
+    scale_fill_viridis_c(option = "magma", direction = -1, name = var, na.value = "grey85") +
+    labs(title = var) +
+    theme_void()
+}
+```
+
+```{r}
+map_meas(meas_cols[2])
+map_meas(meas_cols[7])
+map_meas(meas_cols[34])
+```
